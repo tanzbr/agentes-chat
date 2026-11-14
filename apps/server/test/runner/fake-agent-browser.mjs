@@ -11,6 +11,9 @@
 // `hit` (`{ tag, type, box: [left, top, right, bottom], ref }`) at any `document.elementFromPoint`; a
 // `mouse down` focuses that `ref`; `frames` (`[[width, height]]`) are the page's iframes.
 // `typingMs`: a batch that presses keys or moves the pointer takes that long (a person can step in meanwhile).
+// `hidden`: the tab is behind another one, which Chrome doesn't draw: a script sees `document.visibilityState`
+// "hidden" and the pointer (`mouse`) never lands there (the real one waits out its time). `tab` lists the session's
+// one tab, active, as `targetId` (default "T1"); like the real CLI, it has no `bringtofront`.
 import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 
 const argv = process.argv.slice(2);
@@ -107,6 +110,7 @@ const pageEval = (script, focused) => {
       }
     : null;
   const document = {
+    visibilityState: state.hidden ? "hidden" : "visible",
     activeElement: el,
     elementFromPoint: () => (state.hit?.ref && state.hit.ref === focused ? el : hit),
     querySelector: (selector) => {
@@ -165,6 +169,12 @@ switch (command) {
     out({ success: true, data: {} });
     break;
   case "tab":
+    // `tab`: the list, its one tab the active one.
+    if (args.length === 0) {
+      const tab = { tabId: "t1", targetId: state.targetId ?? "T1", url: state.url, type: "page", active: true };
+      out({ success: true, data: { tabs: [tab] } });
+      break;
+    }
     // `tab <n>`: switch to a tab that is on `tabTo` (a link that opened a new tab).
     if (/^\d+$/.test(args[0] ?? "") && state.tabTo) state.url = state.tabTo;
     out({ success: true, data: {} });
@@ -180,6 +190,9 @@ switch (command) {
     for (const cmd of list) {
       let result = { command: cmd[0], success: true, result: {}, error: null };
       if (cmd[0] === "focus") focused = cmd[1];
+      if (cmd[0] === "mouse" && state.hidden) {
+        result = { command: cmd[0], success: false, result: null, error: "Input.dispatchMouseEvent timed out" };
+      }
       if (cmd[0] === "mouse" && cmd[1] === "down") focused = state.hit?.ref ?? null;
       if (cmd[0] === "get" && cmd[1] === "box") {
         const box = state.boxes?.[cmd[2]];
@@ -246,13 +259,19 @@ switch (command) {
     }
     break;
   }
-  case "eval":
-    // The page's size, or a settle check (true).
-    out({
-      success: true,
-      data: { result: args.join(" ").includes("innerWidth") ? [1280, 800] : true, origin: state.url },
-    });
+  case "eval": {
+    // The page's size, whether its tab is drawn, or a settle check (true).
+    const script = args.join(" ");
+    const result = script.includes("innerWidth")
+      ? [1280, 800]
+      : script.includes("visibilityState")
+        ? state.hidden
+          ? "hidden"
+          : "visible"
+        : true;
+    out({ success: true, data: { result, origin: state.url } });
     break;
+  }
   case "upload":
     out({ success: true, data: { files: args.slice(1) } });
     break;

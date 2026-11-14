@@ -1105,6 +1105,38 @@ export function hitCheckScript(at: Point, box: Box, typing: boolean): string {
  */
 const TAKES_TEXT = `(() => { let e = document.activeElement; while (e && e.shadowRoot && e.shadowRoot.activeElement) e = e.shadowRoot.activeElement; return !!e && (document.designMode === "on" || /^(I?FRAME|OBJECT|EMBED)$/.test(e.tagName) || ${TEXT_FIELD}); })()`;
 
+/**
+ * Whether Chrome draws the agent's tab. It draws only the tab in front of its window, and the pointer waits for a
+ * drawn frame: on the agent's tab once another one opened over it (a link to a new tab, a tab left open), every move
+ * and press waited out its time, and the live view kept its last picture. Measured 2026-11-14 on Chrome 157 headless:
+ * an agent's click waited out the 33 s of a held press, a person's click its 5 s, and `requestAnimationFrame` never
+ * ran there; brought to the front, the same tab answered in milliseconds. It happens when `agent-browser`'s daemon
+ * starts again (it stops when idle) and goes back to the agent's tab with newer tabs in front of it. So a tab that
+ * says "hidden" comes to the front before anything lands on it, and one in front stays as it is: on a desktop,
+ * Chrome's window isn't raised at every command.
+ */
+const VISIBILITY = "document.visibilityState";
+/** What reaches the page through a frame Chrome draws: the pointer, keys (a `find` acts with them) and a screenshot. */
+const DRAWN = new Set([
+  "click",
+  "dblclick",
+  "type",
+  "fill",
+  "press",
+  "key",
+  "keyboard",
+  "keydown",
+  "keyup",
+  "hover",
+  "check",
+  "uncheck",
+  "scroll",
+  "drag",
+  "mouse",
+  "find",
+  "screenshot",
+]);
+
 /** Whether the focus is on a field, before keys go out: anywhere else they would be the page's shortcuts. */
 const FOCUSED_FIELD = `(() => { const e = document.activeElement; if (!e || !${TEXT_FIELD}) throw new Error("agentes:not_text"); return true; })()`;
 
@@ -2219,6 +2251,7 @@ export class BrowserManager {
         });
       }
     }
+    if (DRAWN.has(command)) await this.toFront(session, signal);
     const acting = new AbortController();
     session.acting = acting;
     const stops = signal ? AbortSignal.any([signal, acting.signal]) : acting.signal;
@@ -2254,6 +2287,28 @@ export class BrowserManager {
       if (left) return { success: false, data: null, error: left };
     }
     return answer;
+  }
+
+  /**
+   * The agent's tab to the front when Chrome doesn't draw it (`VISIBILITY`). `bringtofront` is the daemon's (the live
+   * view's relay takes it), not a command of `agent-browser`'s CLI ("Unknown command" in 0.39.1): Chrome's own
+   * endpoint activates the tab the CLI acts on, the active one of its `tab` list. A failure leaves it where it is.
+   */
+  private async toFront(session: Session, signal?: AbortSignal): Promise<void> {
+    const opts = { timeoutMs: QUICK_TIMEOUT_MS, ...(signal ? { signal } : {}) };
+    const seen = await this.run(session, ["eval", VISIBILITY], opts);
+    if (!isRecord(seen.data) || seen.data.result !== "hidden") return;
+    const listed = await this.run(session, ["tab"], opts);
+    const tabs = isRecord(listed.data) && Array.isArray(listed.data.tabs) ? listed.data.tabs : [];
+    const active = tabs.find(
+      (t): t is { targetId: string } => isRecord(t) && t.active === true && typeof t.targetId === "string",
+    );
+    const chrome = session.chrome;
+    if (!active || !chrome) return;
+    await (this.opts.fetch ?? fetch)(
+      `http://127.0.0.1:${chrome.port}/json/activate/${encodeURIComponent(active.targetId)}`,
+      { redirect: "error", signal: AbortSignal.timeout(QUICK_TIMEOUT_MS) },
+    ).catch(() => undefined);
   }
 
   /**
@@ -3785,6 +3840,8 @@ export class BrowserManager {
       return reported;
     });
     if (port === null) throw new RunnerError("browser_closed", "The agent's browser isn't open");
+    // A tab Chrome doesn't draw sends no new picture: the view would keep its last one (`VISIBILITY`).
+    await this.relayFront(port);
     // `pacing=ack` (ADR 0040 §7.1): one frame at a time, the newest, each sent once the last one is acknowledged
     // (`ackSource`); on the URL, so it covers the first frame too.
     const url = `ws://127.0.0.1:${port}/?pacing=ack&maxFps=${STREAM_FPS[mode]}`;
@@ -4093,6 +4150,7 @@ export class BrowserManager {
       let failed = 0;
       let asked = false;
       let nowhere = false;
+      if (parsed.length > 0 && driving()) await this.relayFront(stream.port);
       for (const e of parsed) {
         const wait = driving() ? dragDelay(e, stream.input, this.now(), until) : 0;
         if (wait > 0) await new Promise((r) => setTimeout(r, wait));
@@ -4131,6 +4189,12 @@ export class BrowserManager {
     stream.inputQueue = stream.inputQueue.then(async () => {
       for (const command of releaseHeld(stream.input)) await this.relay(stream.port, command);
     });
+  }
+
+  /** The agent's tab to the front before a person's input lands on it, as before the agent's own (`VISIBILITY`). */
+  private async relayFront(port: number): Promise<void> {
+    const seen = await this.relayAnswer(port, { action: "evaluate", script: VISIBILITY });
+    if (isRecord(seen?.data) && seen.data.result === "hidden") await this.relay(port, { action: "bringtofront" });
   }
 
   /** One command on the daemon's relay; true when it ran. */

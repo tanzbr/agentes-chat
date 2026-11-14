@@ -743,6 +743,32 @@ test("fill clicks the field, selects it and types over it with a person's gaps; 
   expect(asGiven).toEqual([["fill", "@e2", "oi"]]);
 });
 
+test("the agent's tab behind another comes to the front before it acts; one already in front stays as it is", async () => {
+  // Chrome's own endpoint activates the tab `agent-browser` acts on (its CLI has no `bringtofront`).
+  const activated: string[] = [];
+  const t = setup({
+    fetch: (async (url: string) => {
+      activated.push(url);
+      t.page({ hidden: false });
+      return new Response("Target activated");
+    }) as unknown as typeof fetch,
+  });
+  await t.act("open", ["https://chat.example.com"]);
+  // Newer tabs in front of it: Chrome draws only the tab in front, and a pointer on this one would never land.
+  t.page({
+    hidden: true,
+    targetId: "AGENT-TAB",
+    boxes: { "@e1": { x: 600, y: 400, width: 120, height: 40 } },
+    viewport: [1280, 800],
+    hit: { tag: "BUTTON", box: [600, 400, 720, 440] },
+  });
+  expect(await t.act("click", ["@e1"])).toMatchObject({ success: true, data: { clicked: "@e1" } });
+  expect(activated).toEqual([`http://127.0.0.1:${t.chromes[0]?.port}/json/activate/AGENT-TAB`]);
+  // In front now: nothing moves it again (on a desktop that would raise Chrome's window each time).
+  expect(await t.act("click", ["@e1"])).toMatchObject({ success: true });
+  expect(activated).toHaveLength(1);
+});
+
 describe("a person takes control while the agent's pointer and keys are going", () => {
   const typingPage = {
     boxes: { "@e2": { x: 100, y: 100, width: 300, height: 30 } },
@@ -1221,7 +1247,9 @@ test.if(posix)(
       const t = setup({ startChrome: chromesAt(devtools).start, memoryEvents: { agent, agents } });
       await t.act("open", ["https://heavy.example/"]);
       await waitFor(() => devtools.asked.includes("Network.enable page-0"));
-      const ran = (command: string) => t.logged().filter((l) => l.args.includes(command)).length;
+      // The look at the tab's visibility before a click isn't one of the commands counted here.
+      const ran = (command: string) =>
+        t.logged().filter((l) => l.args.includes(command) && !l.args.includes("document.visibilityState")).length;
       t.page({ delayMs: 400 });
       // The agents reached their limit and the kernel stopped the page while a click ran.
       const clicked = t.act("click", ["@e1"]);
@@ -2694,7 +2722,10 @@ test.if(posix)(
   },
 );
 
-/** agent-browser's command relay on the stream port: records each command and answers like the daemon. */
+/**
+ * agent-browser's command relay on the stream port: records each command and answers like the daemon. The look at
+ * the tab's visibility before each batch of a person's input goes in `looks`, apart from the input it comes before.
+ */
 function fakeRelay(answer: (body: Record<string, unknown>) => Record<string, unknown> = () => ({ success: true })) {
   const received: {
     body: Record<string, unknown>;
@@ -2704,12 +2735,14 @@ function fakeRelay(answer: (body: Record<string, unknown>) => Record<string, unk
     /** When it reached the page (ms). */
     at: number;
   }[] = [];
+  const looks: typeof received = [];
   const server = Bun.serve({
     port: 0,
     hostname: "127.0.0.1",
     async fetch(req) {
       const body = (await req.json()) as Record<string, unknown>;
-      received.push({
+      const look = body.action === "evaluate" && String(body.script).includes("visibilityState");
+      (look ? looks : received).push({
         body,
         at: performance.now(),
         origin: req.headers.get("origin"),
@@ -2721,7 +2754,7 @@ function fakeRelay(answer: (body: Record<string, unknown>) => Record<string, unk
       return Response.json({ data: { dispatched: body.type ?? body.action }, ...answer(body) });
     },
   });
-  return { server, received, port: server.port as number };
+  return { server, received, looks, port: server.port as number };
 }
 
 test.if(posix)("a person's input goes through the daemon's command relay, in order, confirmed", async () => {
@@ -2773,6 +2806,64 @@ test.if(posix)("a person's input goes through the daemon's command relay, in ord
     relay.server.stop(true);
   }
 });
+
+test.if(posix)("a person's input on the agent's tab behind another brings that tab to the front first", async () => {
+  const t = setup();
+  let hidden = false;
+  const relay = fakeRelay((body) => {
+    if (body.action === "bringtofront") hidden = false;
+    const asks = body.action === "evaluate" && String(body.script).includes("visibilityState");
+    return asks ? { data: { result: hidden ? "hidden" : "visible" } } : { success: true };
+  });
+  const sent = () => relay.received.map((r) => r.body.type ?? r.body.action);
+  try {
+    await t.act("open", ["https://chat.example.com"]);
+    t.page({ port: relay.port });
+    await t.manager.streamStart(dev, "control");
+    // A tab opened over the agent's while the person drives (a link to a new tab): Chrome draws the agent's no more,
+    // and the person's click would never land on it.
+    hidden = true;
+    relay.looks.length = 0;
+    const click = [
+      { kind: "mouse", type: "mousePressed", x: 5, y: 6, button: "left", clickCount: 1 },
+      { kind: "mouse", type: "mouseReleased", x: 5, y: 6, button: "left", clickCount: 1 },
+    ];
+    expect(await t.manager.input(dev, click)).toEqual({ accepted: 2 });
+    expect(relay.looks).toHaveLength(1);
+    expect(sent()).toEqual(["bringtofront", "mousePressed", "mouseReleased"]);
+    expect(relay.looks[0]?.at).toBeLessThan(relay.received[0]?.at ?? 0);
+    // In front now: the next batch only looks.
+    relay.received.length = 0;
+    expect(await t.manager.input(dev, click)).toEqual({ accepted: 2 });
+    expect(relay.looks).toHaveLength(2);
+    expect(sent()).toEqual(["mousePressed", "mouseReleased"]);
+  } finally {
+    relay.server.stop(true);
+  }
+});
+
+test.if(posix)(
+  "a live view of the agent's tab behind another brings it to the front: its picture would stay frozen",
+  async () => {
+    const t = setup();
+    let hidden = true;
+    const relay = fakeRelay((body) => {
+      if (body.action === "bringtofront") hidden = false;
+      const asks = body.action === "evaluate" && String(body.script).includes("visibilityState");
+      return asks ? { data: { result: hidden ? "hidden" : "visible" } } : { success: true };
+    });
+    try {
+      await t.act("open", ["https://chat.example.com"]);
+      t.page({ port: relay.port });
+      await t.manager.streamStart(dev, "watch");
+      expect(relay.looks).toHaveLength(1);
+      expect(relay.received.map((r) => r.body.action)).toEqual(["bringtofront"]);
+      expect(hidden).toBe(false);
+    } finally {
+      relay.server.stop(true);
+    }
+  },
+);
 
 test.if(posix)("text with nothing on the page to take it is said, and the picture is taken again", async () => {
   const t = setup({ firstFrameMs: 5 });
